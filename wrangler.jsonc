@@ -3,6 +3,7 @@
 	"name": "stt-server",
 	// "main": "src/index.ts",
 	"main": "server.js",
+	"compatibility_date": "2026-11-01",
 	// "upload_source_maps": true,
 	"durable_objects": {
 		"bindings": [
