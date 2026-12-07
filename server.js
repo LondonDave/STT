@@ -47,6 +47,10 @@ export default {
 };
 
 // Durable Object
+// Turn timer: a player gets TURN_MS to act, then a warning and WARN_MS more, then Check (or Fold) is played for them
+const TURN_MS = 50000;
+const WARN_MS = 10000;
+
 export class STTServer extends DurableObject {
 	// Keeps track of all WebSocket connections
 	sessions;
@@ -63,6 +67,11 @@ export class STTServer extends DurableObject {
 			this.state.connected = [0, 0, 0, 0];   // sockets don't survive a restart
 			// state saved before side-pot fields were stored: fill them in
 			if (!this.state.allInSidePot) this.state.pot = this.calculateSidePots();
+			// restored while waiting for a player but with no alarm pending (e.g. saved by older code
+			// or a restart): start their turn timer, otherwise that turn never times out
+			ctx.blockConcurrencyWhile(async () => {
+				if (this.state.turn > 0 && !this.state.startNewHand && (await ctx.storage.getAlarm()) == null) this.startTurnTimer();
+			});
 		} else {
 			this.newTournament();
 		}
@@ -106,6 +115,7 @@ export class STTServer extends DurableObject {
 			board: [],
 
 			pot: [0],
+			potLevel: [0],
 			activeSidePot: 0,              // index of the top pot (contested by players not all-in)
 			allInSidePot: [0, 0, 0, 0],    // per seat: last pot index an all-in seat can win
 			collected: [0, 0, 0, 0],       // per seat: chips won (or returned) this hand; reset in newHand
@@ -121,6 +131,7 @@ export class STTServer extends DurableObject {
 			onTheirBacks: false,
 			handComplete: false,
 			startNewHand: false,
+			warned: false,                 // the player on turn has had the "10 seconds to act" warning
 			
 			playerCount: 0,
 
@@ -143,6 +154,7 @@ export class STTServer extends DurableObject {
 			[players[i], players[j]] = [players[j], players[i]];
 		}
 		this.state.players = players;
+		this.reseatSessions();   // open sockets follow their player to the new seat
 
 		this.newHand();
 		this.save();
@@ -508,6 +520,7 @@ export class STTServer extends DurableObject {
 		if (s.turn != 0) {                       // someone still to act in this betting round
 			s.controls = this.setControls();
 			s.actions[s.turn-1] = '';
+			this.startTurnTimer();
 		}
 		else {		                             // The betting round is over.
 			s.controls = [];
@@ -519,9 +532,29 @@ export class STTServer extends DurableObject {
 		}
 	}
 
-	async alarm() {
+	// A new turn: TURN_MS until the warning. setAlarm replaces any earlier alarm, so acting in time
+	// (betAction -> newTurn) always cancels the previous player's timeout.
+	startTurnTimer = function(){
+		this.state.warned = false;
+		this.ctx.storage.setAlarm(Date.now() + TURN_MS);
+	}
 
-		if (this.state.startNewHand) {
+	async alarm() {
+		const s = this.state;
+
+		// Waiting for the player on turn: first warn them, then act for them
+		if (s.turn > 0 && !s.startNewHand) {
+			if (!s.warned) {
+				s.warned = true;   // the client plays snd78.wav when it sees warn
+				s.message[s.turn-1] = (s.message[s.turn-1] || '') + '\nDealer: You have ' + WARN_MS / 1000 + ' seconds to act';
+				this.ctx.storage.setAlarm(Date.now() + WARN_MS);
+			}
+			else {
+				// out of time: Check if possible, otherwise Fold (betAction -> newTurn starts the next timer)
+				this.betAction(s.turn, { action: s.controls.includes('Check') ? 'Check' : 'Fold' });
+			}
+		}
+		else if (this.state.startNewHand) {
 			const c = this.clock();
 			if (c.onBreak) {
 				// don't deal during a break; this alarm fires again when it ends (startNewHand stays true)
@@ -540,6 +573,7 @@ export class STTServer extends DurableObject {
 			}
 		}
 		else if (this.state.handComplete) {
+			this.sendAdjust();
 			this.payOff();
 			this.state.startNewHand = true;
 			this.ctx.storage.setAlarm(Date.now() + 5000);
@@ -547,6 +581,7 @@ export class STTServer extends DurableObject {
 		// Everyone left is all-in (or only one player has chips): no more betting,
 		// so turn the cards over and run out the rest of the board using calls newRound.	
 		else if (this.state.noMoreMoney && !this.state.onTheirBacks) {
+			this.sendAdjust();
 			this.showDown();   // cards face up; the board is still dealt a street at a time below
 			this.state.onTheirBacks = true;
 			this.ctx.storage.setAlarm(Date.now() + 1000);
@@ -555,7 +590,7 @@ export class STTServer extends DurableObject {
 			this.showDown();   // river showdown
 			this.payOff();
 			this.state.startNewHand = true;
-			this.ctx.storage.setAlarm(Date.now() + 5000);
+			this.ctx.storage.setAlarm(Date.now() + 10000);
 		}		
 		else {
 			this.newRound();
@@ -596,6 +631,7 @@ export class STTServer extends DurableObject {
 		this.state.turn = this.nextTurn(this.state.dealer);
 		this.state.pot = this.calculateSidePots();
 		this.state.controls = this.setControls();
+		if (this.state.turn > 0) this.startTurnTimer();
 
 	}
 
@@ -657,9 +693,9 @@ export class STTServer extends DurableObject {
 			return 0;
 		}
 
-		if ((this.state.atc < this.state.lastFullBet) && this.state.hasActed[next-1]) {
-			this.state.bettingOpen=false;
-		}
+		// A player who has already acted may re-raise only if what they now owe is at least a full raise;
+		// a short all-in (less than a full raise) since they acted lets them call or fold only.
+		this.state.bettingOpen = !(this.state.hasActed[next-1] && this.state.atc < this.state.lastFullBet);
 
 		return next;
 	};
@@ -680,6 +716,7 @@ export class STTServer extends DurableObject {
 		// seats are numbered from 1; chips, bth, btr and actions are indexed by seat - 1
 		const sb = this.state.sb[this.state.level];
 		const bb = this.state.bb[this.state.level];
+		this.state.lastFullBet = bb;   // preflop the big blind is the opening bet, so the minimum raise is a big blind
 
 		if (this.state.playerCount == 2){
 			this.state.turn = this.nextTurn(this.state.dealer);
@@ -689,8 +726,11 @@ export class STTServer extends DurableObject {
 			this.state.turn = this.nextTurn(this.state.turn);
 			this.state.sbseat = this.state.turn;
 			this.postBlind(this.state.turn, sb);
-			
-			this.state.atc = bb - sb;  
+
+			this.state.atc = bb - sb;
+			// newTurn() moves on from the big blind, so the dealer/small blind acts first preflop
+			// (after the flop newRound starts from the dealer, so the big blind acts first)
+			this.state.turn = this.state.bbseat;
 		}
 		else {
 			this.state.turn = this.nextTurn(this.state.dealer);
@@ -749,6 +789,7 @@ export class STTServer extends DurableObject {
 		const left = s.chips[i] - call;                        // chips remaining after calling
 		const pot = s.pot.reduce((a, b) => a + b, 0) + call;   // pot after the call
 		const bb = s.bb[s.level];
+		const min = this.minExtra();                           // minimum bet/raise before this action
 
 		let extra;                                             // amount on top of the call
 		switch (name) {
@@ -760,7 +801,7 @@ export class STTServer extends DurableObject {
 			case 'Raise': case 'Bet': {
 				extra = Number(msg.amount);
 				if (!Number.isInteger(extra) || extra < 1) return reject('Enter a whole number of chips.');
-				if (extra < bb && extra < left) return reject('Minimum ' + name.toLowerCase() + ' is ' + bb + '.');
+				if (extra < min && extra < left) return reject('Minimum ' + name.toLowerCase() + ' is ' + min + '.');
 				break;
 			}
 			default: return;
@@ -768,6 +809,7 @@ export class STTServer extends DurableObject {
 		extra = Math.min(extra, left);                         // more than you have = all-in
 
 		this.putIn(i, call + extra);
+		if (extra >= min) s.lastFullBet = extra;               // a full bet/raise sets the next minimum raise; a short all-in doesn't
 
 		if (name == 'Check') s.actions[i] = 'Check';
 		else if (name == 'Call') s.actions[i] = 'Call';
@@ -786,6 +828,14 @@ export class STTServer extends DurableObject {
 	// pot-based amount": the pot used is the current pot plus the call.
 	// Buttons whose amount would use up (or exceed) the remaining chips are
 	// dropped, since AllIn covers them.
+	// Smallest amount the player on turn may bet or raise (on top of any call), unless going all-in:
+	// a bet is at least the big blind; a raise is at least the last full bet/raise this round (and a big blind).
+	minExtra = function(){
+		const s = this.state, i = s.turn - 1, bb = s.bb[s.level];
+		const facingBet = Math.min(s.atc, s.chips[i] ?? 0) > 0 || s.isLiveBlind;
+		return facingBet ? Math.max(s.lastFullBet, bb) : bb;
+	}
+
 	setControls = function(){
 		const s = this.state, i = s.turn - 1;
 		if (i < 0) return [];                                 // nobody to act
@@ -794,7 +844,8 @@ export class STTServer extends DurableObject {
 		const left = chips - call;                            // chips remaining after calling
 		const pot = s.pot.reduce((a, b) => a + b, 0) + call;  // pot after the call
 		const bb = s.bb[s.level];
-		const fits = amount => amount > 0 && amount < left;
+		const min = this.minExtra();
+		const fits = amount => amount >= min && amount < left;   // at least the minimum, and not all the chips (that's AllIn)
 		const controls = [];
 
 		// Raise options: used when facing a bet, and for the big blind's live option
@@ -805,7 +856,7 @@ export class STTServer extends DurableObject {
 			else if (fits(Math.floor(pot / 2))) controls.push('RaiseHalfPot');
 			if (fits(pot)) controls.push('RaisePot');
 			controls.push('AllIn');
-			if (left > 1) controls.push('Raise');
+			if (left > min) controls.push('Raise');   // any amount from the minimum up to all-in
 		};
 
 		if (call > 0) {
@@ -822,7 +873,7 @@ export class STTServer extends DurableObject {
 				if (fits(Math.floor(pot / 2))) controls.push('BetHalfPot');
 				if (fits(pot)) controls.push('BetPot');
 				controls.push('AllIn');
-				if (chips > 1) controls.push('Bet');
+				if (chips > min) controls.push('Bet');   // any amount from a big blind up to all-in
 			}
 		}
 		return controls;
@@ -891,52 +942,24 @@ export class STTServer extends DurableObject {
 
     };
 
+	// Return the uncalled part of the biggest bet: when the top bettor put in more than anyone else
+	// could or did match (everyone folded to a raise, or an all-in bigger than every caller's stack),
+	// the excess goes back to them before the pots are worked out.
 	sendAdjust = function() {
-		var i,topSeat=0,topCount=0,adjust=0,maxBetThisHand=0;
-		const collected = this.state.collected;   // updated in place, so the result is kept in state
-		const activeSidePot = this.state.activeSidePot;
-
-		if (this.state.pot[activeSidePot]===0){
-			for ( i=0;i<4;i++){
-				if (bth[i]==potLevel[activeSidePot]) {
-					topCount++;
-					topSeat=i+1;
-				}
-			}
-			if (topCount===1){
-				if (chips[topSeat-1] === 0){
-					allInSidePot[topSeat-1]=0;
-				}
-				adjust=pot[activeSidePot-1];
-				chips[topSeat-1]+=adjust;
-				collected[topSeat-1]+=adjust;
-				for ( i=0;i<4;i++){
-					if (bth[i]>potLevel[activeSidePot-1]) {
-						collected[i]+=potLevel[activeSidePot-1]-bth[i];
-						bth[i]=potLevel[activeSidePot-1];
-					}
-				}
-			}
-		} else {
-			for (i=0;i<4;i++){ // maxBetThisHand gets the adjust
-				if (bth[i] > maxBetThisHand){
-					maxBetThisHand = bth[i];
-					topSeat=i+1;
-				}
-			}
-			adjust=pot[activeSidePot];
-			chips[topSeat-1]+=adjust;
-			collected[topSeat-1]+=adjust;
-			for (i=0;i<4;i++){
-				if (bth[i]>potLevel[activeSidePot]) {
-					collected[i]+=potLevel[activeSidePot]-betThisHand[i];
-					bth[i]=potLevel[activeSidePot];
-				}
-			}
+		const s = this.state, bth = s.bth;
+		let top = 0;
+		for (let i = 1; i < bth.length; i++) if (bth[i] > bth[top]) top = i;
+		const second = Math.max(0, ...bth.filter((_, i) => i !== top));
+		const refund = bth[top] - second;
+		if (refund > 0) {
+			s.chips[top] += refund;
+			bth[top] -= refund;
+			s.btr[top] = Math.max(0, s.btr[top] - refund);
+			// an all-in that got chips back isn't all-in any more; left as 'allin' the pot code would only
+			// let it win the pots below its (now non-existent) all-in level, and side pots it should win go unpaid
+			if (s.status[top] === 'allin') s.status[top] = 'active';
 		}
-
-		calculateSidePots();
-
+		s.pot = this.calculateSidePots();
 	};
 
 	showDown = function() {		
@@ -955,40 +978,24 @@ export class STTServer extends DurableObject {
 		});
 	};
 
+	// value is the evaluator's hex code: 0xTabcde where T is the hand type (9 = straight flush ... 1 = high card)
+	// and a..e are card values 2..14 (14 = ace; 5 is the top of a 5-high straight) in order of importance
 	handDescription = function(value){
-		var d;
-		switch (Math.floor(value/0x100000)) {
-			case 9:
-				d = 'a straight flush';
-				break;
-			case 8:
-				d = 'four of a kind';
-				break;
-			case 7:
-				d = 'a full house';
-				break;
-			case 6:
-				d = 'a flush';
-				break;
-			case 5:
-				d = 'a straight';
-				break;
-			case 4:
-				d = 'three of a kind';
-				break;
-			case 3:
-				d = 'two pair';
-				break;
-			case 2:
-				d = 'a pair';
-				break;
-			case 1:
-				d = 'high card';
-				break;
-			default:
-				d = 'an unknown hand';
+		const v = n => Math.floor(value / 16 ** n) % 16;          // hex digit n (0 = rightmost)
+		const r = n => ['', '', '2','3','4','5','6','7','8','9','10','J','Q','K','A'][v(n)] || '?';
+		const rs = n => r(n) + 's';                                // plural, e.g. "As", "8s"
+		switch (v(5)) {
+			case 9: return v(4) == 14 ? 'a royal flush' : `a straight flush ${r(4)}-high`;
+			case 8: return `four ${rs(4)}`;
+			case 7: return `a full house ${rs(4)} over ${rs(3)}`;
+			case 6: return `a flush ${r(4)}-high`;
+			case 5: return `a straight ${r(4)}-high`;
+			case 4: return `three ${rs(4)}`;
+			case 3: return `two pair ${rs(4)} and ${rs(3)}`;
+			case 2: return `a pair of ${rs(4)}`;
+			case 1: return `high card ${r(4)}`;
+			default: return 'an unknown hand';
 		}
-		return d;
 	}
 
 	payOff = function() {
@@ -1087,6 +1094,8 @@ export class STTServer extends DurableObject {
 			cards: state.cards.map((c,i) => (i == seat-1 || state.faceUp?.[i]) ? c : (c.length > 0 ? ['back','back'] : c)),
 			actions: state.actions,          // 'Check', 'Fold', ...
 			controls: state.turn == seat ? state.controls : [],
+			warn: state.turn == seat && !!state.warned,   // this player has been warned: 10 seconds left
+			min_bet: state.turn == seat && state.turn > 0 ? Math.min(this.minExtra(), state.chips[seat-1] - Math.min(state.atc, state.chips[seat-1])) : 0,   // prefill for the Bet/Raise box
 			connected: state.connected                    
 		};
 
@@ -1097,19 +1106,17 @@ export class STTServer extends DurableObject {
 		// Name is the last path segment of the url, e.g. wss://host/dave -> "dave"
 		const name = new URL(request.url).pathname.split("/").filter(Boolean).pop() ?? "";
 
-		// /reset starts a new tournament (connected flags are kept, since sockets stay open)
+		// /reset starts a new tournament; newTournament re-seats the open sockets and their connected flags
 		if (name === "reset") {
 			const next = this.state.tournamentNo + 1;
-			const connected = this.state.connected;
 			this.newTournament();
 			this.state.tournamentNo = next;
-			this.state.connected = connected;
 			this.save();
 			this.broadcast();
 			return new Response("New tournament " + next);
 		}
 		// Seat number (1-based) of that player; 0 if the name is not seated
-		const seat = this.state.players.findIndex(p => p.toLowerCase() === name.toLowerCase()) + 1;
+		const seat = this.seatOf(name);
 
 		// Creates two ends of a WebSocket connection.
 		const webSocketPair = new WebSocketPair();
@@ -1172,6 +1179,22 @@ export class STTServer extends DurableObject {
 		// Broadcast the message to all the connections,
 		// including the one that sent the message.
 		this.broadcast();
+	}
+
+	// Seat number (1-based) of the player with this name; 0 if not seated
+	seatOf(name) {
+		return this.state.players.findIndex(p => p.toLowerCase() === String(name).toLowerCase()) + 1;
+	}
+
+	// Recompute each open socket's seat from its player name (the seat order changes in newTournament),
+	// and rebuild the connected flags to match.
+	reseatSessions() {
+		const s = this.state;
+		s.connected = s.players.map(() => 0);
+		this.sessions.forEach(info => {
+			info.seat = this.seatOf(info.name);
+			if (info.seat > 0) s.connected[info.seat - 1] = 1;
+		});
 	}
 
 	// Send every connected client the table state from its own seat's point of view.
