@@ -1005,6 +1005,8 @@ export class STTServer extends DurableObject {
 
 		potWinnersList.forEach(v => this.splitPot(v));
 
+		s.pot = [0];
+
 		// announce each winner to every seat's chat log
 		s.collected.forEach((amount, i) => {
 			if (amount <= 0) return;   // seat won nothing
