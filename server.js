@@ -57,14 +57,20 @@ export class STTServer extends DurableObject {
 
 	constructor(ctx, env) {
 		super(ctx, env);
+		// Rebuild the session map from sockets the runtime kept open while this object hibernated.
+		// Each socket carries its { id, name, seat } as a serialized attachment.
 		this.sessions = new Map();
+		for (const ws of this.ctx.getWebSockets()) {
+			const info = ws.deserializeAttachment();
+			if (info) this.sessions.set(ws, info);
+		}
 
 		// Restore the persisted tournament, or start a new one if there is none.
 		// ctx.storage.kv is the synchronous KV API of SQLite-backed Durable Objects.
 		const saved = this.ctx.storage.kv.get("state");
 		if (saved) {
 			this.state = saved;
-			this.state.connected = [0, 0, 0, 0];   // sockets don't survive a restart
+			this.reseatSessions();   // connected flags follow the sockets still open (e.g. after waking from hibernation)
 			// state saved before side-pot fields were stored: fill them in
 			if (!this.state.allInSidePot) this.state.pot = this.calculateSidePots();
 			// restored while waiting for a player but with no alarm pending (e.g. saved by older code
@@ -1124,10 +1130,9 @@ export class STTServer extends DurableObject {
 		const webSocketPair = new WebSocketPair();
 		const [client, server] = Object.values(webSocketPair);
 
-		// Calling `accept()` tells the runtime that this WebSocket is to begin terminating
-		// request within the Durable Object. It has the effect of "accepting" the connection,
-		// and allowing the WebSocket to send and receive messages.
-		server.accept();
+		// Hibernation API: the runtime holds the socket and calls webSocketMessage/webSocketClose,
+		// so this object can be evicted from memory between messages without dropping the connection.
+		this.ctx.acceptWebSocket(server);
 
 		// Mark this seat as connected (seat is 1-based; 0 = not seated)
 		if (seat > 0) this.state.connected[seat - 1] = 1;
@@ -1135,24 +1140,31 @@ export class STTServer extends DurableObject {
 		// Generate a random UUID for the session.
 		const id = crypto.randomUUID();
 		// Add the WebSocket connection to the map of active sessions.
-		this.sessions.set(server, { id, name, seat });
+		const info = { id, name, seat };
+		this.sessions.set(server, info);
+		// Store it on the socket so it survives hibernation (restored in the constructor)
+		server.serializeAttachment(info);
 
 		// Send the new client its state, and tell everyone else this seat is now connected.
 		this.broadcast();
-
-		server.addEventListener("message", (event) => {
-			this.handleWebSocketMessage(server, event.data);
-		});
-
-		// When the client closes the connection, clean up the server side.
-		server.addEventListener("close", () => {
-			this.handleConnectionClose(server);
-		});
 
 		return new Response(null, {
 			status: 101,
 			webSocket: client,
 		});
+	}
+
+	// Hibernation API handlers, called by the runtime (waking this object if it was evicted)
+	async webSocketMessage(ws, message) {
+		return this.handleWebSocketMessage(ws, message);
+	}
+
+	async webSocketClose(ws, code, reason, wasClean) {
+		return this.handleConnectionClose(ws);
+	}
+
+	async webSocketError(ws, error) {
+		return this.handleConnectionClose(ws);
 	}
 
 	async handleWebSocketMessage(ws, message) {
@@ -1193,9 +1205,10 @@ export class STTServer extends DurableObject {
 	reseatSessions() {
 		const s = this.state;
 		s.connected = s.players.map(() => 0);
-		this.sessions.forEach(info => {
+		this.sessions.forEach((info, ws) => {
 			info.seat = this.seatOf(info.name);
 			if (info.seat > 0) s.connected[info.seat - 1] = 1;
+			ws.serializeAttachment(info);   // keep the new seat across hibernation
 		});
 	}
 
@@ -1221,6 +1234,10 @@ export class STTServer extends DurableObject {
 		this.broadcast();
 		// With web_socket_auto_reply_to_close (compat date >= 2026-04-07), the runtime
 		// auto-replies to Close frames. Calling close() is safe but no longer required.
-		ws.close(1000, "Durable Object is closing WebSocket");
+		try {
+			ws.close(1000, "Durable Object is closing WebSocket");
+		} catch (err) {
+			// already closed (e.g. called from webSocketError)
+		}
 	}
 }
