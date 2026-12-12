@@ -1018,7 +1018,7 @@ export class STTServer extends DurableObject {
 			if (amount <= 0) return;   // seat won nothing
 			// handComplete is already true here only when everyone else folded: no cards were shown
 			const hand = s.handComplete ? '' : ` with ${this.handDescription(s.evaluation[i])}`;
-			const line = `\nDealer: ${s.players[i]} wins ${amount}${hand}`;
+			const line = `\nHand ${s.handNo}: ${s.players[i]} wins ${amount}${hand}`;
 			for (let k = 0; k < s.players.length; k++) {
 				s.message[k] = (s.message[k] || '') + line;
 			}
