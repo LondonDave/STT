@@ -193,7 +193,7 @@ function winEstimator(hands, board){
 	else if (need > 0) {
 		// random runouts: a partial Fisher-Yates shuffle picks `need` cards each trial
 		const deck = remaining.slice();
-		for (let t = 0; t < 1000; t++) {
+		for (let t = 0; t < 5000; t++) {
 			for (let i = 0; i < need; i++) {
 				const j = i + Math.floor(Math.random() * (deck.length - i));
 				[deck[i], deck[j]] = [deck[j], deck[i]];
