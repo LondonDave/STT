@@ -51,6 +51,161 @@ export default {
 const TURN_MS = 50000;
 const WARN_MS = 10000;
 
+// Value of the best 5-card hand in 7 cards (numbers 0-51: suit = floor(n/13), rank = n%13, 0 = ace).
+// Same logic and hex codes as evaluate() in createDeal, without the profile and mask.
+function handValue7(cards){
+	var card, i, cardCount, handValue1, handValue2, suits, ranks, order, highCard, flushCard, flushSuit, count, maxMeld, maxMeldRank, secondPairRank;
+	suits = [0,0,0,0];
+	ranks = []; order = []; highCard = []; flushCard = [];
+	for (i=0;i<14;i++){ranks[i]=0;}
+	for (i=0;i<53;i++){order[i]=0;}
+	for (i=0;i< 7;i++){highCard[i]=0;}
+	for (i=0;i<13;i++){flushCard[i]=0;}
+
+	for (card=0; card<7; card++){
+		const suit = Math.floor(cards[card]/13), rank = cards[card]%13;
+		suits[suit]++;
+		ranks[rank]++;
+		order[suit*13+rank]++;
+	}
+	ranks[13]=ranks[0];
+
+	maxMeld=1;
+	maxMeldRank=0;
+	secondPairRank=0;
+
+	//find the biggest meld e.g.fours,trips,a pair or no pair
+	for (i=13;i>0;i--){
+		if (ranks[i]>maxMeld) {
+			maxMeld=ranks[i];
+			maxMeldRank=i;
+		}
+	}
+	//for pairs or trips find if there is a second pair
+	if (maxMeld==2 || maxMeld==3){
+		for (i=13;i>0;i--){
+			if (ranks[i]>1 && i!=maxMeldRank){
+				secondPairRank=i;
+				break;
+			}
+		}
+	}
+	//make a list of high cards of rank different from maxMeld and secondPair
+	cardCount=0;
+	for (i=13;i>0;i--){
+		if (ranks[i]>0 && i!=maxMeldRank && i!=secondPairRank) {
+			highCard[cardCount]=i;
+			cardCount++;
+		}
+	}
+	//assign values for fours,full house,trips,two pairs,pairs and no pair
+	handValue1=0;
+	handValue2=0;
+	switch (maxMeld) {
+		case 4:
+			handValue1=8*0x100000 + (maxMeldRank+1)*0x10000 + (highCard[0]+1)*0x1000 ;
+			break;
+		case 3:
+			if (secondPairRank!==0) handValue1=7*0x100000 + (maxMeldRank+1)*0x10000 + (secondPairRank+1)*0x1000 ;
+			else handValue1=4*0x100000 + (maxMeldRank+1)*0x10000 + (highCard[0]+1)*0x1000 + (highCard[1]+1)*0x100;
+			break;
+		case 2:
+			if (secondPairRank!==0) handValue1=3*0x100000 + (maxMeldRank+1)*0x10000 + (secondPairRank+1)*0x1000+ (highCard[0]+1)*0x100 ;
+			else handValue1=2*0x100000 + (maxMeldRank+1)*0x10000 + (highCard[0]+1)*0x1000 + (highCard[1]+1)*0x100 + (highCard[2]+1)*0x10;
+			break;
+		case 1:
+			handValue1=1*0x100000 + (highCard[0]+1)*0x10000 + (highCard[1]+1)*0x1000 + (highCard[2]+1)*0x100 + (highCard[3]+1)*0x10 +(highCard[4]+1);
+			break;
+	}
+	//check for flush
+	flushSuit=-1;
+	for (i=0;i<4;i++){
+		if (suits[i]>=5) flushSuit=i;
+	}
+	if (flushSuit>=0){
+		// check for straight flush and evaluate
+		order[(flushSuit+1)*13]=order[flushSuit*13];
+		count=0;
+		for (i=(flushSuit+1)*13;i>=flushSuit*13;i--){
+			if (order[i]>0) count++;
+			else count=0;
+			if (count==5){
+				handValue2 = 9*0x100000 + (i-flushSuit*13+5)*0x10000;
+				break;
+			}
+		}
+		if (handValue2===0){
+			//evaluate flush
+			count=0;
+			for (i=(flushSuit+1)*13;i>=flushSuit*13;i--){
+				if (order[i]>0){
+					flushCard[count]=i-flushSuit*13;
+					count++;
+				}
+			}
+			handValue2 = 6*0x100000 + (flushCard[0]+1)*0x10000 + (flushCard[1]+1)*0x1000 + (flushCard[2]+1)*0x100 + (flushCard[3]+1)*0x10 + (flushCard[4]+1) ;
+		}
+	} else {
+		//check for straight
+		count=0;
+		for (i=13;i>=0;i--){
+			if (ranks[i]>0) count++;
+			else count=0;
+			if (count==5) {
+				handValue2=5*0x100000 + (i+5)*0x10000;
+				break;
+			}
+		}
+	}
+	return Math.max(handValue1, handValue2);
+}
+
+// Chance of each hand winning from the board so far. hands: [['As','Kd'], ...]; board: 0, 3 or 4 card strings.
+// A 3 or 4 card board is run out with every possible remaining card; an empty board with 1000 random runouts.
+// A tie gives each tied hand an equal share of that runout. Returns probabilities in the order of hands.
+function winEstimator(hands, board){
+	const toNum = c => "shdc".indexOf(c[1]) * 13 + "A23456789TJQK".indexOf(c[0]);
+	const holes = hands.map(h => h.map(toNum));
+	const known = board.map(toNum);
+	const used = new Set([...known, ...holes.flat()]);
+	const remaining = [];
+	for (let n = 0; n < 52; n++) if (!used.has(n)) remaining.push(n);
+
+	const wins = hands.map(() => 0);
+	let runouts = 0;
+	const score = extra => {
+		const full = known.concat(extra);
+		const values = holes.map(h => handValue7(full.concat(h)));
+		const best = Math.max(...values);
+		const winners = values.filter(v => v === best).length;
+		values.forEach((v, i) => { if (v === best) wins[i] += 1 / winners; });
+		runouts++;
+	};
+
+	const need = 5 - known.length;
+	if (need === 1) {
+		for (const a of remaining) score([a]);
+	}
+	else if (need === 2) {
+		for (let a = 0; a < remaining.length; a++)
+			for (let b = a + 1; b < remaining.length; b++) score([remaining[a], remaining[b]]);
+	}
+	else if (need > 0) {
+		// random runouts: a partial Fisher-Yates shuffle picks `need` cards each trial
+		const deck = remaining.slice();
+		for (let t = 0; t < 1000; t++) {
+			for (let i = 0; i < need; i++) {
+				const j = i + Math.floor(Math.random() * (deck.length - i));
+				[deck[i], deck[j]] = [deck[j], deck[i]];
+			}
+			score(deck.slice(0, need));
+		}
+	}
+	else score([]);
+
+	return wins.map(w => w / runouts);
+}
+
 export class STTServer extends DurableObject {
 	// Keeps track of all WebSocket connections
 	sessions;
@@ -590,6 +745,7 @@ export class STTServer extends DurableObject {
 			this.sendAdjust();
 			this.showDown();   // cards face up; the board is still dealt a street at a time below
 			this.state.onTheirBacks = true;
+			this.announceOdds();
 			this.ctx.storage.setAlarm(Date.now() + 1000);
 		}		
 		else if (this.state.roundNo >= 4) {
@@ -600,6 +756,7 @@ export class STTServer extends DurableObject {
 		}		
 		else {
 			this.newRound();
+			if (this.state.onTheirBacks) this.announceOdds();
 			// Cards on their backs: nobody can bet, so newTurn will never set the next alarm.
 			// Keep dealing a street per second until roundNo reaches 4 and the branch above pays out.
 			if (this.state.onTheirBacks) this.ctx.storage.setAlarm(Date.now() + 1000);
@@ -968,8 +1125,20 @@ export class STTServer extends DurableObject {
 		s.pot = this.calculateSidePots();
 	};
 
-	showDown = function() {		
+	showDown = function() {
 		this.state.faceUp = this.state.status.map(s => s === 'active' || s === 'allin');
+	};
+
+	// With the cards on their backs and the board not complete, the dealer tells everyone each hand's chance of winning
+	announceOdds = function() {
+		const s = this.state;
+		if (s.board.length >= 5) return;
+		const seats = [];
+		s.status.forEach((st, i) => { if (st === 'active' || st === 'allin') seats.push(i); });
+		if (seats.length < 2) return;
+		const odds = winEstimator(seats.map(i => s.cards[i]), s.board);
+		const line = '\nDealer: ' + seats.map((seat, k) => `${s.players[seat]} ${Math.round(odds[k] * 100)}%`).join(', ');
+		s.message = s.message.map(m => (m || '') + line);
 	};
 
 	splitPot = function(pW){
