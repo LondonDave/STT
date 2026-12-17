@@ -161,7 +161,7 @@ function handValue7(cards){
 }
 
 // Chance of each hand winning from the board so far. hands: [['As','Kd'], ...]; board: 0, 3 or 4 card strings.
-// A 3 or 4 card board is run out with every possible remaining card; an empty board with 1000 random runouts.
+// A 3 or 4 card board is run out with every possible remaining card; an empty board with 5000 random runouts.
 // A tie gives each tied hand an equal share of that runout. Returns probabilities in the order of hands.
 function winEstimator(hands, board){
 	const toNum = c => "shdc".indexOf(c[1]) * 13 + "A23456789TJQK".indexOf(c[0]);
@@ -1137,7 +1137,7 @@ export class STTServer extends DurableObject {
 		s.status.forEach((st, i) => { if (st === 'active' || st === 'allin') seats.push(i); });
 		if (seats.length < 2) return;
 		const odds = winEstimator(seats.map(i => s.cards[i]), s.board);
-		const line = '\nDealer: ' + seats.map((seat, k) => `${s.players[seat]} ${Math.round(odds[k] * 100)}%`).join(', ');
+		const line = '\nDealer: ' + ['Preflop ','','','Flop ','Turn '][s.board.length] + seats.map((seat, k) => `${s.players[seat]} ${Math.round(odds[k] * 100)}%`).join(', ');
 		s.message = s.message.map(m => (m || '') + line);
 	};
 
